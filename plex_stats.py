@@ -22,6 +22,8 @@ HA_TOKEN = os.environ.get("HA_TOKEN", "")
 HA_ENTITY_PREFIX = os.environ.get("HA_ENTITY_PREFIX", "plex")
 
 REQUEST_TIMEOUT = 15
+HISTORY_MAXRESULTS = 200
+MAX_STATE_LENGTH = 255
 
 
 def slugify(text: str) -> str:
@@ -95,6 +97,71 @@ def build_entities(stats: dict, prefix: str = HA_ENTITY_PREFIX) -> list[dict]:
     return entities
 
 
+def describe_media(item) -> str:
+    """Return a readable title for a history item."""
+    if item.type == "episode":
+        show = item.grandparentTitle or ""
+        season = getattr(item, "parentIndex", None)
+        number = getattr(item, "index", None)
+        parts = [show] if show else []
+        if season is not None and number is not None:
+            parts.append(f"S{season:02d}E{number:02d}")
+        parts.append(item.title)
+        return " - ".join(parts)
+    if item.type == "movie" and getattr(item, "year", None):
+        return f"{item.title} ({item.year})"
+    return item.title
+
+
+def collect_last_watched(server: PlexServer, maxresults: int = HISTORY_MAXRESULTS) -> list[dict]:
+    """Return the most recent history entry for each Plex user."""
+    users = {account.id: account.name for account in server.systemAccounts()}
+
+    latest = {}
+    for item in server.history(maxresults=maxresults):
+        account_id = getattr(item, "accountID", None)
+        if account_id in latest:
+            # History comes back newest first, so keep the first entry per user.
+            continue
+        latest[account_id] = {
+            "account_id": account_id,
+            "username": users.get(account_id, f"user {account_id}"),
+            "title": describe_media(item),
+            "media_type": item.type,
+            "year": getattr(item, "year", None),
+            "library": getattr(item, "librarySectionTitle", None),
+            "viewed_at": item.viewedAt.isoformat() if getattr(item, "viewedAt", None) else None,
+        }
+
+    return list(latest.values())
+
+
+def build_last_watched_entities(
+    entries: list[dict], prefix: str = HA_ENTITY_PREFIX
+) -> list[dict]:
+    """Turn the last-watched entries into Home Assistant sensor states."""
+    entities = []
+    for entry in entries:
+        key = slugify(entry["username"])
+        state = entry["title"][:MAX_STATE_LENGTH]
+        entities.append(
+            {
+                "entity_id": f"sensor.{prefix}_{key}_last_watched",
+                "state": state,
+                "attributes": {
+                    "friendly_name": f"{entry['username']} last watched",
+                    "icon": "mdi:play-circle-outline",
+                    "username": entry["username"],
+                    "media_type": entry["media_type"],
+                    "year": entry["year"],
+                    "library": entry["library"],
+                    "viewed_at": entry["viewed_at"],
+                },
+            }
+        )
+    return entities
+
+
 def push_to_home_assistant(entities: list[dict]) -> None:
     """Set each entity state through the Home Assistant REST API."""
     session = requests.Session()
@@ -134,9 +201,10 @@ def main() -> None:
 
     server = PlexServer(PLEX_URL, PLEX_TOKEN)
     stats = collect_stats(server)
-    print(json.dumps(stats, indent=2))
+    last_watched = collect_last_watched(server)
+    print(json.dumps({"stats": stats, "last_watched": last_watched}, indent=2))
 
-    push_to_home_assistant(build_entities(stats))
+    push_to_home_assistant(build_entities(stats) + build_last_watched_entities(last_watched))
 
 
 if __name__ == "__main__":
