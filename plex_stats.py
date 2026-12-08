@@ -8,6 +8,8 @@ your Home Assistant user profile.
 import json
 import os
 import re
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 
 import requests
 from dotenv import load_dotenv
@@ -22,7 +24,9 @@ HA_TOKEN = os.environ.get("HA_TOKEN", "")
 HA_ENTITY_PREFIX = os.environ.get("HA_ENTITY_PREFIX", "plex")
 
 REQUEST_TIMEOUT = 15
-HISTORY_MAXRESULTS = 200
+HISTORY_MAXRESULTS = 50
+WATCHED_WINDOW_DAYS = 30
+RECENT_WINDOW_DAYS = 7
 MAX_STATE_LENGTH = 255
 
 
@@ -113,52 +117,132 @@ def describe_media(item) -> str:
     return item.title
 
 
-def collect_last_watched(server: PlexServer, maxresults: int = HISTORY_MAXRESULTS) -> list[dict]:
-    """Return the most recent history entry for each Plex user."""
-    users = {account.id: account.name for account in server.systemAccounts()}
+def summarize_history(entries: list, username: str, now: datetime) -> dict:
+    """Build the summary for one user from their recent history."""
+    watched_cutoff = now - timedelta(days=WATCHED_WINDOW_DAYS)
+    recent_cutoff = now - timedelta(days=RECENT_WINDOW_DAYS)
 
-    latest = {}
-    for item in server.history(maxresults=maxresults):
-        account_id = getattr(item, "accountID", None)
-        if account_id in latest:
-            # History comes back newest first, so keep the first entry per user.
-            continue
-        latest[account_id] = {
-            "account_id": account_id,
-            "username": users.get(account_id, f"user {account_id}"),
-            "title": describe_media(item),
-            "media_type": item.type,
-            "year": getattr(item, "year", None),
-            "library": getattr(item, "librarySectionTitle", None),
-            "viewed_at": item.viewedAt.isoformat() if getattr(item, "viewedAt", None) else None,
-        }
+    genres = Counter()
+    shows = Counter()
+    watched_count = 0
+    watched_minutes = 0
 
-    return list(latest.values())
+    for item in entries:
+        viewed_at = getattr(item, "viewedAt", None)
+        if viewed_at is not None and viewed_at >= watched_cutoff:
+            watched_count += 1
+
+        if viewed_at is not None and viewed_at >= recent_cutoff:
+            duration = getattr(item, "duration", None) or 0
+            watched_minutes += duration / 60000
+
+        if item.type == "episode" and getattr(item, "grandparentTitle", None):
+            shows[item.grandparentTitle] += 1
+
+        for genre in getattr(item, "genres", None) or []:
+            genres[genre.tag] += 1
+
+    latest = entries[0] if entries else None
+
+    return {
+        "username": username,
+        "last_watched": describe_media(latest) if latest else None,
+        "last_watched_at": (
+            latest.viewedAt.isoformat()
+            if latest is not None and getattr(latest, "viewedAt", None)
+            else None
+        ),
+        "watched_last_30_days": watched_count,
+        "top_genre": genres.most_common(1)[0][0] if genres else None,
+        "top_show": shows.most_common(1)[0][0] if shows else None,
+        "minutes_last_7_days": round(watched_minutes),
+        "history_size": len(entries),
+    }
 
 
-def build_last_watched_entities(
-    entries: list[dict], prefix: str = HA_ENTITY_PREFIX
+def collect_user_stats(
+    server: PlexServer, maxresults: int = HISTORY_MAXRESULTS, now: datetime | None = None
 ) -> list[dict]:
-    """Turn the last-watched entries into Home Assistant sensor states."""
+    """Return a summary for each Plex user from their own recent history."""
+    now = now or datetime.now(timezone.utc)
+
+    summaries = []
+    for account in server.systemAccounts():
+        entries = server.history(accountID=account.id, maxresults=maxresults)
+        if not entries:
+            continue
+        summaries.append(summarize_history(entries, account.name, now))
+
+    return summaries
+
+
+def build_user_entities(
+    summaries: list[dict], prefix: str = HA_ENTITY_PREFIX
+) -> list[dict]:
+    """Turn the per-user summaries into Home Assistant sensor states."""
     entities = []
-    for entry in entries:
-        key = slugify(entry["username"])
-        state = entry["title"][:MAX_STATE_LENGTH]
+    for summary in summaries:
+        name = summary["username"]
+        state = (summary["last_watched"] or "unknown")[:MAX_STATE_LENGTH]
         entities.append(
             {
-                "entity_id": f"sensor.{prefix}_{key}_last_watched",
+                "entity_id": f"sensor.{prefix}_{slugify(name)}_last_watched",
                 "state": state,
                 "attributes": {
-                    "friendly_name": f"{entry['username']} last watched",
+                    "friendly_name": f"{name} last watched",
                     "icon": "mdi:play-circle-outline",
-                    "username": entry["username"],
-                    "media_type": entry["media_type"],
-                    "year": entry["year"],
-                    "library": entry["library"],
-                    "viewed_at": entry["viewed_at"],
+                    "username": name,
+                    "viewed_at": summary["last_watched_at"],
                 },
             }
         )
+        entities.append(
+            {
+                "entity_id": f"sensor.{prefix}_{slugify(name)}_watched_last_30_days",
+                "state": summary["watched_last_30_days"],
+                "attributes": {
+                    "friendly_name": f"{name} watched in last 30 days",
+                    "icon": "mdi:calendar-check",
+                    "unit_of_measurement": "items",
+                    "username": name,
+                },
+            }
+        )
+        entities.append(
+            {
+                "entity_id": f"sensor.{prefix}_{slugify(name)}_top_genre",
+                "state": (summary["top_genre"] or "unknown")[:MAX_STATE_LENGTH],
+                "attributes": {
+                    "friendly_name": f"{name} top genre",
+                    "icon": "mdi:tag-multiple",
+                    "username": name,
+                },
+            }
+        )
+        entities.append(
+            {
+                "entity_id": f"sensor.{prefix}_{slugify(name)}_top_show",
+                "state": (summary["top_show"] or "unknown")[:MAX_STATE_LENGTH],
+                "attributes": {
+                    "friendly_name": f"{name} top show",
+                    "icon": "mdi:television-classic",
+                    "username": name,
+                },
+            }
+        )
+        entities.append(
+            {
+                "entity_id": f"sensor.{prefix}_{slugify(name)}_minutes_last_7_days",
+                "state": summary["minutes_last_7_days"],
+                "attributes": {
+                    "friendly_name": f"{name} minutes in last 7 days",
+                    "icon": "mdi:clock-outline",
+                    "unit_of_measurement": "min",
+                    "username": name,
+                },
+            }
+        )
+
     return entities
 
 
@@ -201,10 +285,10 @@ def main() -> None:
 
     server = PlexServer(PLEX_URL, PLEX_TOKEN)
     stats = collect_stats(server)
-    last_watched = collect_last_watched(server)
-    print(json.dumps({"stats": stats, "last_watched": last_watched}, indent=2))
+    users = collect_user_stats(server)
+    print(json.dumps({"stats": stats, "users": users}, indent=2))
 
-    push_to_home_assistant(build_entities(stats) + build_last_watched_entities(last_watched))
+    push_to_home_assistant(build_entities(stats) + build_user_entities(users))
 
 
 if __name__ == "__main__":
