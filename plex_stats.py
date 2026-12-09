@@ -102,6 +102,15 @@ def build_entities(stats: dict, prefix: str = HA_ENTITY_PREFIX) -> list[dict]:
     return entities
 
 
+def as_utc(value: datetime | None) -> datetime | None:
+    """Return a timezone-aware UTC datetime. Plex may send naive times."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 def describe_media(item) -> str:
     """Return a readable title for a history item."""
     if item.type == "episode":
@@ -120,6 +129,7 @@ def describe_media(item) -> str:
 
 def summarize_history(entries: list, username: str, now: datetime) -> dict:
     """Build the summary for one user from their recent history."""
+    now = as_utc(now)
     watched_cutoff = now - timedelta(days=WATCHED_WINDOW_DAYS)
     recent_cutoff = now - timedelta(days=RECENT_WINDOW_DAYS)
 
@@ -129,7 +139,7 @@ def summarize_history(entries: list, username: str, now: datetime) -> dict:
     watched_minutes = 0
 
     for item in entries:
-        viewed_at = getattr(item, "viewedAt", None)
+        viewed_at = as_utc(getattr(item, "viewedAt", None))
         if viewed_at is not None and viewed_at >= watched_cutoff:
             watched_count += 1
 
@@ -149,7 +159,7 @@ def summarize_history(entries: list, username: str, now: datetime) -> dict:
         "username": username,
         "last_watched": describe_media(latest) if latest else None,
         "last_watched_at": (
-            latest.viewedAt.isoformat()
+            as_utc(latest.viewedAt).isoformat()
             if latest is not None and getattr(latest, "viewedAt", None)
             else None
         ),
