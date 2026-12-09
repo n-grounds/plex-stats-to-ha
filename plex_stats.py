@@ -9,6 +9,7 @@ import json
 import os
 import random
 import re
+import unicodedata
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
@@ -31,9 +32,23 @@ RECENT_WINDOW_DAYS = 7
 MAX_STATE_LENGTH = 255
 
 
-def slugify(text: str) -> str:
-    """Turn text into a form that is safe for an entity id."""
-    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
+def slugify(text: str, fallback: str = "") -> str:
+    """Turn text into a form that is safe for an entity id.
+
+    Accents are removed, other characters become single underscores, and an
+    empty result uses the fallback so an entity id is never left empty.
+    """
+    normalized = unicodedata.normalize("NFKD", text or "")
+    ascii_text = normalized.encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^a-z0-9]+", "_", ascii_text.lower()).strip("_")
+    return slug or fallback
+
+
+def clean_state(value: object) -> str:
+    """Make a text value safe to use as an entity state."""
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or ""))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:MAX_STATE_LENGTH] or "unknown"
 
 
 def collect_stats(server: PlexServer) -> dict:
@@ -83,8 +98,8 @@ def build_entities(stats: dict, prefix: str = HA_ENTITY_PREFIX) -> list[dict]:
         },
     ]
 
-    for library in stats["libraries"]:
-        key = slugify(library["title"])
+    for index, library in enumerate(stats["libraries"]):
+        key = slugify(library["title"], f"library_{index + 1}")
         entities.append(
             {
                 "entity_id": f"sensor.{prefix}_{key}_items",
@@ -124,10 +139,12 @@ def describe_media(item) -> str:
         return " - ".join(parts)
     if item.type == "movie" and getattr(item, "year", None):
         return f"{item.title} ({item.year})"
-    return item.title
+    return item.title or "unknown"
 
 
-def summarize_history(entries: list, username: str, now: datetime) -> dict:
+def summarize_history(
+    entries: list, username: str, now: datetime, account_id: int | None = None
+) -> dict:
     """Build the summary for one user from their recent history."""
     now = as_utc(now)
     watched_cutoff = now - timedelta(days=WATCHED_WINDOW_DAYS)
@@ -157,6 +174,7 @@ def summarize_history(entries: list, username: str, now: datetime) -> dict:
 
     return {
         "username": username,
+        "account_id": account_id,
         "last_watched": describe_media(latest) if latest else None,
         "last_watched_at": (
             as_utc(latest.viewedAt).isoformat()
@@ -214,10 +232,14 @@ def collect_user_stats(
 
     summaries = []
     for account in server.systemAccounts():
+        name = (getattr(account, "name", None) or "").strip()
+        if not name:
+            # Some accounts have no name, and they cannot make an entity id.
+            continue
         entries = server.history(accountID=account.id, maxresults=maxresults)
         if not entries:
             continue
-        summaries.append(summarize_history(entries, account.name, now))
+        summaries.append(summarize_history(entries, name, now, account.id))
 
     return summaries
 
@@ -229,10 +251,12 @@ def build_user_entities(
     entities = []
     for summary in summaries:
         name = summary["username"]
-        state = (summary["last_watched"] or "unknown")[:MAX_STATE_LENGTH]
+        account_id = summary.get("account_id")
+        key = slugify(name, f"user_{account_id}" if account_id else "user")
+        state = clean_state(summary["last_watched"])
         entities.append(
             {
-                "entity_id": f"sensor.{prefix}_{slugify(name)}_last_watched",
+                "entity_id": f"sensor.{prefix}_{key}_last_watched",
                 "state": state,
                 "attributes": {
                     "friendly_name": f"{name} last watched",
@@ -244,7 +268,7 @@ def build_user_entities(
         )
         entities.append(
             {
-                "entity_id": f"sensor.{prefix}_{slugify(name)}_watched_last_30_days",
+                "entity_id": f"sensor.{prefix}_{key}_watched_last_30_days",
                 "state": summary["watched_last_30_days"],
                 "attributes": {
                     "friendly_name": f"{name} watched in last 30 days",
@@ -256,8 +280,8 @@ def build_user_entities(
         )
         entities.append(
             {
-                "entity_id": f"sensor.{prefix}_{slugify(name)}_top_genre",
-                "state": (summary["top_genre"] or "unknown")[:MAX_STATE_LENGTH],
+                "entity_id": f"sensor.{prefix}_{key}_top_genre",
+                "state": clean_state(summary["top_genre"]),
                 "attributes": {
                     "friendly_name": f"{name} top genre",
                     "icon": "mdi:tag-multiple",
@@ -267,8 +291,8 @@ def build_user_entities(
         )
         entities.append(
             {
-                "entity_id": f"sensor.{prefix}_{slugify(name)}_top_show",
-                "state": (summary["top_show"] or "unknown")[:MAX_STATE_LENGTH],
+                "entity_id": f"sensor.{prefix}_{key}_top_show",
+                "state": clean_state(summary["top_show"]),
                 "attributes": {
                     "friendly_name": f"{name} top show",
                     "icon": "mdi:television-classic",
@@ -278,7 +302,7 @@ def build_user_entities(
         )
         entities.append(
             {
-                "entity_id": f"sensor.{prefix}_{slugify(name)}_minutes_last_7_days",
+                "entity_id": f"sensor.{prefix}_{key}_minutes_last_7_days",
                 "state": summary["minutes_last_7_days"],
                 "attributes": {
                     "friendly_name": f"{name} minutes in last 7 days",
@@ -312,7 +336,7 @@ def build_on_this_day_entities(
     return [
         {
             "entity_id": f"sensor.{prefix}_movie_on_this_day",
-            "state": label[:MAX_STATE_LENGTH],
+            "state": clean_state(label),
             "attributes": {
                 "friendly_name": "Movie released on this day",
                 "icon": "mdi:cake-variant",
@@ -339,6 +363,7 @@ def push_to_home_assistant(entities: list[dict]) -> None:
         }
     )
 
+    rejected = []
     for entity in entities:
         url = f"{HA_URL}/api/states/{entity['entity_id']}"
         response = session.post(
@@ -348,8 +373,20 @@ def push_to_home_assistant(entities: list[dict]) -> None:
             ),
             timeout=REQUEST_TIMEOUT,
         )
-        response.raise_for_status()
+        if response.status_code >= 400:
+            # Show why Home Assistant said no, and keep the other entities.
+            rejected.append(entity["entity_id"])
+            print(
+                f"Rejected {entity['entity_id']} "
+                f"({response.status_code}): {response.text[:200]}"
+            )
+            continue
         print(f"Sent {entity['entity_id']} = {entity['state']}")
+
+    if rejected:
+        raise SystemExit(
+            f"Home Assistant rejected {len(rejected)} entities: {', '.join(rejected)}"
+        )
 
 
 def main() -> None:
