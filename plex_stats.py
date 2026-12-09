@@ -142,11 +142,43 @@ def describe_media(item) -> str:
     return item.title or "unknown"
 
 
+def item_minutes(item, server=None, cache: dict | None = None) -> float:
+    """Return the full length of a history item in minutes.
+
+    History rows from Plex have no length, so load the media item itself.
+    """
+    duration = getattr(item, "duration", None) or 0
+    if duration:
+        return duration / 60000
+    if server is None:
+        return 0.0
+
+    key = getattr(item, "ratingKey", None)
+    if key is None:
+        return 0.0
+
+    cache = cache if cache is not None else {}
+    if key not in cache:
+        try:
+            source = item.source() if hasattr(item, "source") else server.fetchItem(key)
+            cache[key] = (getattr(source, "duration", None) or 0) / 60000
+        except Exception as error:  # the media may be gone from the server
+            print(f"Could not read the length of item {key}: {error}")
+            cache[key] = 0.0
+    return cache[key]
+
+
 def summarize_history(
-    entries: list, username: str, now: datetime, account_id: int | None = None
+    entries: list,
+    username: str,
+    now: datetime,
+    account_id: int | None = None,
+    server=None,
+    duration_cache: dict | None = None,
 ) -> dict:
     """Build the summary for one user from their recent history."""
     now = as_utc(now)
+    duration_cache = duration_cache if duration_cache is not None else {}
     watched_cutoff = now - timedelta(days=WATCHED_WINDOW_DAYS)
     recent_cutoff = now - timedelta(days=RECENT_WINDOW_DAYS)
 
@@ -161,8 +193,7 @@ def summarize_history(
             watched_count += 1
 
         if viewed_at is not None and viewed_at >= recent_cutoff:
-            duration = getattr(item, "duration", None) or 0
-            watched_minutes += duration / 60000
+            watched_minutes += item_minutes(item, server, duration_cache)
 
         if item.type == "episode" and getattr(item, "grandparentTitle", None):
             shows[item.grandparentTitle] += 1
@@ -231,6 +262,7 @@ def collect_user_stats(
     now = now or datetime.now(timezone.utc)
 
     summaries = []
+    duration_cache: dict = {}
     for account in server.systemAccounts():
         name = (getattr(account, "name", None) or "").strip()
         if not name:
@@ -239,7 +271,11 @@ def collect_user_stats(
         entries = server.history(accountID=account.id, maxresults=maxresults)
         if not entries:
             continue
-        summaries.append(summarize_history(entries, name, now, account.id))
+        summaries.append(
+            summarize_history(
+                entries, name, now, account.id, server, duration_cache
+            )
+        )
 
     return summaries
 
