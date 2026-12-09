@@ -7,6 +7,7 @@ your Home Assistant user profile.
 
 import json
 import os
+import random
 import re
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -160,6 +161,41 @@ def summarize_history(entries: list, username: str, now: datetime) -> dict:
     }
 
 
+def find_movie_on_this_day(server: PlexServer, now: datetime | None = None) -> dict | None:
+    """Pick a random movie that had its original release on today's day and month."""
+    now = now or datetime.now()
+    matches = []
+
+    for section in server.library.sections():
+        if section.type != "movie":
+            continue
+        for movie in section.all():
+            released = getattr(movie, "originallyAvailableAt", None)
+            if released is None:
+                continue
+            if released.month == now.month and released.day == now.day:
+                matches.append(movie)
+
+    if not matches:
+        return None
+
+    # Keep the same movie for the whole day, but pick a new one each day.
+    picker = random.Random(f"{now.date().isoformat()}")
+    movie = picker.choice(matches)
+    released = movie.originallyAvailableAt
+
+    return {
+        "title": movie.title,
+        "year": getattr(movie, "year", None),
+        "released": released.date().isoformat(),
+        "summary": getattr(movie, "summary", None),
+        "genres": [genre.tag for genre in getattr(movie, "genres", None) or []],
+        "rating": getattr(movie, "rating", None),
+        "duration_minutes": round((getattr(movie, "duration", None) or 0) / 60000),
+        "matches": len(matches),
+    }
+
+
 def collect_user_stats(
     server: PlexServer, maxresults: int = HISTORY_MAXRESULTS, now: datetime | None = None
 ) -> list[dict]:
@@ -246,6 +282,43 @@ def build_user_entities(
     return entities
 
 
+def build_on_this_day_entities(
+    pick: dict | None, prefix: str = HA_ENTITY_PREFIX
+) -> list[dict]:
+    """Turn the movie picked for today into a Home Assistant sensor state."""
+    if pick is None:
+        return [
+            {
+                "entity_id": f"sensor.{prefix}_movie_on_this_day",
+                "state": "unknown",
+                "attributes": {
+                    "friendly_name": "Movie released on this day",
+                    "icon": "mdi:cake-variant",
+                },
+            }
+        ]
+
+    label = f"{pick['title']} ({pick['year']})" if pick["year"] else pick["title"]
+    return [
+        {
+            "entity_id": f"sensor.{prefix}_movie_on_this_day",
+            "state": label[:MAX_STATE_LENGTH],
+            "attributes": {
+                "friendly_name": "Movie released on this day",
+                "icon": "mdi:cake-variant",
+                "title": pick["title"],
+                "year": pick["year"],
+                "original_release_date": pick["released"],
+                "genres": pick["genres"],
+                "rating": pick["rating"],
+                "duration": pick["duration_minutes"],
+                "summary": pick["summary"],
+                "matches": pick["matches"],
+            },
+        }
+    ]
+
+
 def push_to_home_assistant(entities: list[dict]) -> None:
     """Set each entity state through the Home Assistant REST API."""
     session = requests.Session()
@@ -286,9 +359,18 @@ def main() -> None:
     server = PlexServer(PLEX_URL, PLEX_TOKEN)
     stats = collect_stats(server)
     users = collect_user_stats(server)
-    print(json.dumps({"stats": stats, "users": users}, indent=2))
+    on_this_day = find_movie_on_this_day(server)
+    print(
+        json.dumps(
+            {"stats": stats, "users": users, "on_this_day": on_this_day}, indent=2
+        )
+    )
 
-    push_to_home_assistant(build_entities(stats) + build_user_entities(users))
+    push_to_home_assistant(
+        build_entities(stats)
+        + build_user_entities(users)
+        + build_on_this_day_entities(on_this_day)
+    )
 
 
 if __name__ == "__main__":
