@@ -368,11 +368,10 @@ def build_on_this_day_entities(
             }
         ]
 
-    label = f"{pick['title']} ({pick['year']})" if pick["year"] else pick["title"]
     return [
         {
             "entity_id": f"sensor.{prefix}_movie_on_this_day",
-            "state": clean_state(label),
+            "state": clean_state(pick["title"]),
             "attributes": {
                 "friendly_name": "Movie released on this day",
                 "icon": "mdi:cake-variant",
