@@ -3,6 +3,10 @@
 Set PLEX_URL, PLEX_TOKEN, HA_URL and HA_TOKEN before you run this script,
 for example in a .env file. HA_TOKEN is a long-lived access token from
 your Home Assistant user profile.
+
+TMDB_API_KEY is optional. When it is set, the movie released on this day
+uses TMDb release dates for TMDB_REGION (default US) instead of the single
+release date that Plex stores, which can be from any country.
 """
 
 import json
@@ -24,6 +28,10 @@ PLEX_TOKEN = os.environ.get("PLEX_TOKEN", "")
 HA_URL = os.environ.get("HA_URL", "").rstrip("/")
 HA_TOKEN = os.environ.get("HA_TOKEN", "")
 HA_ENTITY_PREFIX = os.environ.get("HA_ENTITY_PREFIX", "plex")
+TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
+TMDB_REGION = os.environ.get("TMDB_REGION", "US").strip().upper() or "US"
+TMDB_DETAILS_URL = "https://api.themoviedb.org/3/movie/{id}/release_dates"
+THEATRICAL_RELEASE_TYPE = 3
 
 REQUEST_TIMEOUT = 15
 HISTORY_MAXRESULTS = 50
@@ -220,10 +228,91 @@ def summarize_history(
     }
 
 
-def find_movie_on_this_day(server: PlexServer, now: datetime | None = None) -> dict | None:
+def tmdb_id_for(movie) -> str | None:
+    """Return the TMDb id of a Plex movie, or None."""
+    for guid in getattr(movie, "guids", None) or []:
+        value = getattr(guid, "id", None) or ""
+        if value.startswith("tmdb://"):
+            return value.split("://", 1)[1]
+
+    agent_guid = getattr(movie, "guid", None) or ""
+    if agent_guid.startswith("tmdb://"):
+        return agent_guid.split("://", 1)[1]
+    return None
+
+
+def tmdb_params() -> dict:
+    """Return the TMDb auth for the key: a query parameter or a bearer token."""
+    return {} if TMDB_API_KEY.count(".") == 2 else {"api_key": TMDB_API_KEY}
+
+
+def region_release_dates(movie, session, cache: dict) -> list[tuple]:
+    """Return (date, type) release dates of a movie in the chosen region."""
+    tmdb_id = tmdb_id_for(movie)
+    if tmdb_id is None:
+        return []
+
+    if tmdb_id not in cache:
+        dates = []
+        try:
+            response = session.get(
+                TMDB_DETAILS_URL.format(id=tmdb_id),
+                params=tmdb_params(),
+                timeout=REQUEST_TIMEOUT,
+            )
+            response.raise_for_status()
+            for entry in response.json().get("results", []):
+                if (entry.get("iso_3166_1") or "").upper() != TMDB_REGION:
+                    continue
+                for release in entry.get("release_dates", []):
+                    raw = (release.get("release_date") or "").replace("Z", "+00:00")
+                    if not raw:
+                        continue
+                    try:
+                        dates.append(
+                            (
+                                datetime.fromisoformat(raw).date(),
+                                release.get("type"),
+                            )
+                        )
+                    except ValueError:
+                        continue
+        except (requests.RequestException, ValueError) as error:
+            print(f"Could not read release dates for {movie.title}: {error}")
+        cache[tmdb_id] = dates
+
+    return cache[tmdb_id]
+
+
+def filter_to_region(
+    candidates: list, now: datetime, session, cache: dict | None = None
+) -> list[tuple]:
+    """Keep the movies that had a release in the chosen region on today's day.
+
+    Plex stores one release date per movie and it can be from any country, so
+    the date comes from TMDb instead.
+    """
+    cache = cache if cache is not None else {}
+    kept = []
+    for movie in candidates:
+        dates = region_release_dates(movie, session, cache)
+        on_the_day = [
+            entry for entry in dates if entry[0].month == now.month and entry[0].day == now.day
+        ]
+        if not on_the_day:
+            continue
+        # A theatrical release is the usual one to show first.
+        on_the_day.sort(key=lambda entry: (entry[1] != THEATRICAL_RELEASE_TYPE, entry[0]))
+        kept.append((movie, on_the_day[0][0]))
+    return kept
+
+
+def find_movie_on_this_day(
+    server: PlexServer, now: datetime | None = None, session=None
+) -> dict | None:
     """Pick a random movie that had its original release on today's day and month."""
     now = now or datetime.now()
-    matches = []
+    candidates = []
 
     for section in server.library.sections():
         if section.type != "movie":
@@ -233,20 +322,29 @@ def find_movie_on_this_day(server: PlexServer, now: datetime | None = None) -> d
             if released is None:
                 continue
             if released.month == now.month and released.day == now.day:
-                matches.append(movie)
+                candidates.append(movie)
+
+    matches = [(movie, movie.originallyAvailableAt) for movie in candidates]
+    if TMDB_API_KEY:
+        session = session or requests.Session()
+        matches = filter_to_region(candidates, now, session)
+    elif candidates:
+        print(
+            "TMDB_API_KEY is not set, so the release date may be from another country."
+        )
 
     if not matches:
         return None
 
     # Keep the same movie for the whole day, but pick a new one each day.
     picker = random.Random(f"{now.date().isoformat()}")
-    movie = picker.choice(matches)
-    released = movie.originallyAvailableAt
+    movie, released = picker.choice(matches)
 
     return {
         "title": movie.title,
         "year": getattr(movie, "year", None),
-        "released": released.date().isoformat(),
+        "released": released.isoformat(),
+        "release_region": TMDB_REGION if TMDB_API_KEY else None,
         "summary": getattr(movie, "summary", None),
         "genres": [genre.tag for genre in getattr(movie, "genres", None) or []],
         "rating": getattr(movie, "rating", None),
@@ -378,6 +476,7 @@ def build_on_this_day_entities(
                 "title": pick["title"],
                 "year": pick["year"],
                 "original_release_date": pick["released"],
+                "release_region": pick.get("release_region"),
                 "genres": pick["genres"],
                 "rating": pick["rating"],
                 "duration": pick["duration_minutes"],
